@@ -1,0 +1,7 @@
+# Ignore proprietary IPA binaries and extracted payloads
+*.ipa
+Payload/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

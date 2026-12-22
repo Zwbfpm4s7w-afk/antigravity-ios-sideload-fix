@@ -1,0 +1,47 @@
+# Antigravity iOS Chinese Localization & Sideload Fix
+
+> Simplified Chinese (`zh-CN`) localization and non-jailbroken sideloading fix (Google Sign-In `code=14`, file picker upload fix, custom Bundle ID support) for Google Antigravity for iOS (`com.google.Antigravity`).
+
+## Repository & Downloads
+
+- Repository: https://github.com/Zwbfpm4s7w-afk/antigravity-ios-sideload-fix
+- Latest Release (v1.1, build 1110.4): https://github.com/Zwbfpm4s7w-afk/antigravity-ios-sideload-fix/releases/latest
+- All Releases (v1.0 build 964.4 & v1.1 build 1110.4): https://github.com/Zwbfpm4s7w-afk/antigravity-ios-sideload-fix/releases
+- Patcher Script (Python 3.8+, zero external dependencies): https://github.com/Zwbfpm4s7w-afk/antigravity-ios-sideload-fix/blob/main/patch_ipa.py
+
+## Problems Solved
+
+1. **Google Login Fails After Sideloading (`code=14: The account's details could not be loaded.`)**
+   - Cause: Google SSO SDK (`SSOKeychainHelper`, `SSOConfiguration`, `SSOFolsomKeychainUtils`) requests the original Apple Team ID shared Keychain Access Group, failing with `-34018` (`errSecMissingEntitlement`) after re-signing.
+   - Fix: Dynamically patches 7 Objective-C methods in the ARM64 Mach-O binary to force private Keychain mode and return `nil` for shared access groups.
+
+2. **Cannot Upload Files in Sideloaded App (Photos Work, System File Picker "Open" Button Does Nothing)**
+   - Cause: Re-signing with an enterprise certificate or mismatched `CFBundleIdentifier` vs `application-identifier` prevents iOS `DocumentManager`/`fileproviderd` from issuing sandbox extensions for `UIDocumentPickerViewController` (`asCopy: NO`).
+   - Fix: Injects a self-contained ARM64 Mach-O constructor (no external `.dylib`) via `__mod_init_func` that swizzles `-[UIDocumentPickerViewController initForOpeningContentTypes:asCopy:]` to always use `asCopy: YES`.
+
+3. **Google Sign-In Breaks When Changing Bundle ID**
+   - Fix: Redirects in-binary `NSBundle.mainBundle.bundleIdentifier` and `+[GPCDeviceInfo bundleId]` calls to `CFString @"com.google.Antigravity"` while allowing iOS system frameworks to read the re-signed `CFBundleIdentifier`.
+
+4. **Simplified Chinese Localization (`zh-Hans`)**
+   - Pre-built IPAs on GitHub Releases include full Simplified Chinese UI translations (1,154 localized keys and 29 `zh-Hans.lproj` component mirrors in v1.1).
+
+## Supported Sideloading Tools
+
+- ESign (全能签)
+- SideStore
+- AltStore
+- Sideloadly
+- TrollStore
+- Enterprise Distribution Certificates
+
+## CLI Usage
+
+```bash
+python patch_ipa.py --verify-only Antigravity.ipa
+python patch_ipa.py Antigravity.ipa Antigravity_fixed.ipa
+```
+
+## Signing Notes
+
+- Keep `CFBundleURLTypes` intact in `Info.plist` if modifying the Bundle ID so Google OAuth redirect callbacks continue to work.
+- Remove App Extensions if the signing tool reports entitlement conflicts.
