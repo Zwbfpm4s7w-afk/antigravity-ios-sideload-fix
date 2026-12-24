@@ -21,7 +21,7 @@ jobs:
 
       - name: Setup Python & Pillow
         run: |
-          python3 -m pip install --upgrade pip pillow
+          python3 -m pip install --break-system-packages pillow
 
       - name: Download current sanitized IPAs from Releases
         env:
