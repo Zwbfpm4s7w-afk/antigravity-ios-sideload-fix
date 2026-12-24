@@ -220,8 +220,49 @@ def compose_icon(bg: Image.Image, fg: Image.Image, mask: Image.Image, add_glow: 
     return out.convert("RGB")
 
 
-def generate_xcassets(mask: Image.Image, xcassets_dir: Path) -> None:
+def render_color_mark(base_img: Image.Image, target_size: int = 1024) -> Image.Image:
+    """
+    Center the original full-color Antigravity A-mark (preserving its RGBA colors)
+    on a transparent target_size x target_size canvas.
+    """
+    rgba = base_img.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    a_min, _ = alpha.getextrema()
+    if a_min >= 200:
+        # Opaque white-background fallback: derive alpha from non-white pixels
+        gray = rgba.convert("L")
+        inv = ImageOps.invert(gray)
+        alpha = inv.point(lambda p: 0 if p < 18 else min(255, int((p - 18) * 255 / 110)))
+        rgba.putalpha(alpha)
+
+    bbox = alpha.getbbox()
+    if bbox:
+        cropped = rgba.crop(bbox)
+        cw, ch = cropped.size
+        scale = int(target_size * 0.64) / max(cw, ch)
+        nw, nh = max(1, int(cw * scale)), max(1, int(ch * scale))
+        resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
+        canvas.paste(resized, ((target_size - nw) // 2, (target_size - nh) // 2), resized)
+        return canvas
+
+    return rgba.resize((target_size, target_size), Image.Resampling.LANCZOS)
+
+
+def compose_rgba_mark(bg: Image.Image, mark_rgba: Image.Image, add_glow: tuple[int, int, int] | None = None) -> Image.Image:
+    out = bg.copy().convert("RGBA")
+    if add_glow is not None:
+        glow_layer = Image.new("RGBA", out.size, add_glow + (255,))
+        glow_mask = mark_rgba.getchannel("A").filter(ImageFilter.GaussianBlur(radius=28))
+        glow_mask = glow_mask.point(lambda p: int(p * 0.35))
+        out.paste(glow_layer, (0, 0), glow_mask)
+    out.paste(mark_rgba, (0, 0), mark_rgba)
+    return out.convert("RGB")
+
+
+def generate_xcassets(base_img: Image.Image, mask: Image.Image, xcassets_dir: Path) -> None:
     size = mask.size[0]
+    color_mark = render_color_mark(base_img, target_size=size)
     xcassets_dir.mkdir(parents=True, exist_ok=True)
     (xcassets_dir / "Contents.json").write_text(
         json.dumps({"info": {"author": "xcode", "version": 1}}, indent=2),
@@ -229,6 +270,22 @@ def generate_xcassets(mask: Image.Image, xcassets_dir: Path) -> None:
     )
 
     specs = {
+        "AppIconFull": {
+            "any": compose_rgba_mark(
+                make_linear_gradient(size, (255, 255, 255), (248, 250, 253)),
+                color_mark,
+            ),
+            "dark": compose_rgba_mark(
+                make_linear_gradient(size, (18, 20, 24), (30, 34, 42)),
+                color_mark,
+                add_glow=(120, 165, 255),
+            ),
+            "tinted": compose_icon(
+                make_linear_gradient(size, (16, 16, 18), (0, 0, 0)),
+                make_linear_gradient(size, (255, 255, 255), (210, 216, 228)),
+                mask,
+            ),
+        },
         "AppIconZenith": {
             "any": compose_icon(
                 make_linear_gradient(size, (248, 251, 255), (232, 241, 252)),
@@ -598,16 +655,122 @@ def merge_car_with_bom_framework(orig_car: Path, alt_car: Path, out_car: Path) -
         raise RuntimeError(f"assetutil verification failed: rc={res.returncode}")
 
     info = json.loads(res.stdout)
-    zenith_items = [x for x in info if isinstance(x, dict) and x.get("Name") == "AppIconZenith"]
-    graphite_items = [x for x in info if isinstance(x, dict) and x.get("Name") == "AppIconGraphite"]
-    zenith_apps = sorted({x.get("Appearance") or "UIAppearanceAny" for x in zenith_items})
-    graphite_apps = sorted({x.get("Appearance") or "UIAppearanceAny" for x in graphite_items})
+    for icon_name in ("AppIconFull", "AppIconZenith", "AppIconGraphite"):
+        items = [x for x in info if isinstance(x, dict) and x.get("Name") == icon_name]
+        apps = sorted({x.get("Appearance") or "UIAppearanceAny" for x in items})
+        print(f"[assetutil] {icon_name} ({len(items)} items) appearances = {apps}")
+        if not apps:
+            raise RuntimeError(f"Merged Assets.car missing {icon_name}!")
     primary_count = sum(1 for x in info if isinstance(x, dict) and str(x.get("Name", "")).startswith("AppIcon"))
     print(f"[assetutil] OK! total items={len(info)}, AppIcon* items={primary_count}")
-    print(f"[assetutil] AppIconZenith ({len(zenith_items)} items) appearances  = {zenith_apps}")
-    print(f"[assetutil] AppIconGraphite ({len(graphite_items)} items) appearances = {graphite_apps}")
-    if not zenith_apps or not graphite_apps:
-        raise RuntimeError("Merged Assets.car missing AppIconZenith or AppIconGraphite!")
+
+
+def encode_b(from_va: int, to_va: int) -> int:
+    delta = to_va - from_va
+    if delta % 4 != 0 or not (-(1 << 27) <= delta < (1 << 27)):
+        raise ValueError(f"Branch out of range: 0x{from_va:x} -> 0x{to_va:x}")
+    return 0x14000000 | ((delta >> 2) & 0x03FFFFFF)
+
+
+def encode_movz(rd: int, imm16: int, shift: int = 0) -> int:
+    hw = shift // 16
+    return 0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def encode_movk(rd: int, imm16: int, shift: int = 0) -> int:
+    hw = shift // 16
+    return 0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def patch_primary_icon_switch_binary(binary_path: Path) -> None:
+    """
+    Patch the fullColor (w22 == 0) branch of setMarkFinish in the Antigravity Mach-O
+    so selecting the primary icon calls setAlternateIconName("AppIconFull") instead
+    of setAlternateIconName(nil), which silently fails on sideloaded builds.
+    """
+    data = bytearray(binary_path.read_bytes())
+
+    # Locate __TEXT segment bounds and vmaddr
+    ncmds = struct.unpack_from("<I", data, 16)[0]
+    off = 32
+    text_vmaddr = None
+    text_filesize = None
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            segname = data[off + 8 : off + 24].rstrip(b"\x00").decode("ascii", "ignore")
+            if segname == "__TEXT":
+                text_vmaddr, _, _, text_filesize = struct.unpack_from("<QQQQ", data, off + 24)
+                break
+        off += cmdsize
+    if text_vmaddr is None or text_filesize is None:
+        raise RuntimeError("Could not find __TEXT segment in Mach-O")
+
+    # Find CBZ w22, target followed closely by MOVZ x8, #0x655a ("Ze") & MOVK x8, #0x696e, LSL #16 ("ni")
+    patch_off = None
+    scan_limit = min(len(data), 0x400000)
+    for o in range(0, scan_limit - 16, 4):
+        insn = struct.unpack_from("<I", data, o)[0]
+        if (insn & 0xFF00001F) == 0x34000016:  # CBZ w22, <imm19>
+            i2 = struct.unpack_from("<I", data, o + 8)[0]
+            i3 = struct.unpack_from("<I", data, o + 12)[0]
+            if i2 == 0xD28CAB48 and i3 == 0xF2AD2DC8:
+                imm19 = (insn >> 5) & 0x7FFFF
+                if imm19 & 0x40000:
+                    imm19 -= 0x80000
+                target_off = o + imm19 * 4
+                # Verify expected tail: MOV x0, x22; MOV x1, x21; MOV x20, x19
+                t1, t2, t3 = struct.unpack_from("<III", data, target_off + 4)
+                if (t1, t2, t3) == (0xAA1603E0, 0xAA1503E1, 0xAA1303F4):
+                    patch_off = target_off
+                    break
+
+    if patch_off is None:
+        raise RuntimeError("Could not locate fullColor icon switch branch in Mach-O")
+
+    existing = struct.unpack_from("<I", data, patch_off)[0]
+    if (existing & 0xFC000000) == 0x14000000:
+        print(f"[BinaryPatch] 0x{text_vmaddr + patch_off:x} already patched with B; skipping")
+        return
+    if existing != 0xAA1603F5:  # MOV x21, x22
+        raise RuntimeError(f"Unexpected instruction at 0x{patch_off:x}: 0x{existing:08x}")
+
+    # Find a 32-byte zeroed code cave near the end of __TEXT
+    cave_off = None
+    for cand in range((text_filesize - 0x100) & ~0xF, text_filesize - 0x2000, -0x40):
+        if cand > 0 and all(b == 0 for b in data[cand : cand + 0x40]):
+            cave_off = cand
+            break
+    if cave_off is None:
+        raise RuntimeError("No free 64-byte zero cave found at end of __TEXT")
+
+    patch_va = text_vmaddr + patch_off
+    resume_va = patch_va + 4
+    cave_va = text_vmaddr + cave_off
+
+    # Swift SmallString "AppIconFull" (11 ASCII bytes):
+    #   x22 = int.from_bytes(b"AppIconF", "little") = 0x466e6f6349707041
+    #   x21 = int.from_bytes(b"ull\x00\x00\x00\x00\xeb", "little") = 0xeb000000006c6c75
+    lo = int.from_bytes(b"AppIconF", "little")
+    hi = int.from_bytes(b"ull\x00\x00\x00\x00\xeb", "little")
+
+    stub = [
+        encode_movz(22, (lo >> 0) & 0xFFFF, 0),
+        encode_movk(22, (lo >> 16) & 0xFFFF, 16),
+        encode_movk(22, (lo >> 32) & 0xFFFF, 32),
+        encode_movk(22, (lo >> 48) & 0xFFFF, 48),
+        encode_movz(21, (hi >> 0) & 0xFFFF, 0),
+        encode_movk(21, (hi >> 16) & 0xFFFF, 16),
+        encode_movk(21, (hi >> 48) & 0xFFFF, 48),
+        encode_b(cave_va + 7 * 4, resume_va),
+    ]
+
+    for idx, insn in enumerate(stub):
+        struct.pack_into("<I", data, cave_off + idx * 4, insn)
+    struct.pack_into("<I", data, patch_off, encode_b(patch_va, cave_va))
+
+    binary_path.write_bytes(data)
+    print(f"[BinaryPatch] patched fullColor @ 0x{patch_va:x} -> cave 0x{cave_va:x} (\"AppIconFull\") -> 0x{resume_va:x}")
 
 
 def patch_ipa_with_alt_icons(input_ipa: Path, output_ipa: Path) -> None:
@@ -626,7 +789,7 @@ def patch_ipa_with_alt_icons(input_ipa: Path, output_ipa: Path) -> None:
         base_img = extract_primary_icon_from_car_or_ipa(app_dir, work)
         mark_mask = extract_mark_mask(base_img, target_size=1024)
         xcassets_dir = work / "AltIcons.xcassets"
-        generate_xcassets(mark_mask, xcassets_dir)
+        generate_xcassets(base_img, mark_mask, xcassets_dir)
 
         # 2. Compile AltIcons.car via native actool
         compiled_dir = work / "compiled"
@@ -638,10 +801,12 @@ def patch_ipa_with_alt_icons(input_ipa: Path, output_ipa: Path) -> None:
         shutil.copy2(merged_car, orig_car)
 
         # 4. Copy compiled fallback PNGs for alternate icons into app bundle
-        for png in compiled_dir.glob("AppIconZenith*.png"):
-            shutil.copy2(png, app_dir / png.name)
-        for png in compiled_dir.glob("AppIconGraphite*.png"):
-            shutil.copy2(png, app_dir / png.name)
+        for prefix in ("AppIconFull", "AppIconZenith", "AppIconGraphite"):
+            for png in compiled_dir.glob(f"{prefix}*.png"):
+                shutil.copy2(png, app_dir / png.name)
+
+        # 5. Patch binary so switching back to fullColor uses "AppIconFull" instead of nil
+        patch_primary_icon_switch_binary(app_dir / "Antigravity")
 
         # 5. Update Info.plist with CFBundleAlternateIcons while preserving primary AppIcon
         info_plist_path = app_dir / "Info.plist"
