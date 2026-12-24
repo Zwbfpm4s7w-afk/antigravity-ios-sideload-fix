@@ -1,0 +1,75 @@
+name: Build macOS Alternate Icons (Light / Dark / Tinted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_to_release:
+        description: "Upload rebuilt IPAs directly to GitHub Releases v1.0.0 & v1.1.0"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-icons:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python & Pillow
+        run: |
+          python3 -m pip install --upgrade pip pillow
+
+      - name: Download current sanitized IPAs from Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work_in work_out
+          gh release download v1.1.0 -p "Antigravity_1.1_zh-CN_sideload_fixed.ipa" -D work_in
+          gh release download v1.0.0 -p "Antigravity_1.0_zh-CN_sideload_fixed.ipa" -D work_in
+          ls -lh work_in
+
+      - name: Compile Dark/Tinted Alternate Icons & Merge Assets.car (v1.1)
+        run: |
+          python3 scripts/build_alt_icons_macos.py \
+            --input-ipa work_in/Antigravity_1.1_zh-CN_sideload_fixed.ipa \
+            --output-ipa work_out/Antigravity_1.1_zh-CN_sideload_fixed.ipa
+
+      - name: Compile Dark/Tinted Alternate Icons & Merge Assets.car (v1.0)
+        run: |
+          python3 scripts/build_alt_icons_macos.py \
+            --input-ipa work_in/Antigravity_1.0_zh-CN_sideload_fixed.ipa \
+            --output-ipa work_out/Antigravity_1.0_zh-CN_sideload_fixed.ipa
+
+      - name: Verify IPA integrity & SHA-256
+        run: |
+          shasum -a 256 work_out/*.ipa
+          python3 -c "
+          import zipfile
+          for p in ['work_out/Antigravity_1.0_zh-CN_sideload_fixed.ipa', 'work_out/Antigravity_1.1_zh-CN_sideload_fixed.ipa']:
+              with zipfile.ZipFile(p) as z:
+                  assert z.testzip() is None, f'corrupt zip: {p}'
+                  names = z.namelist()
+                  for bad in ('_CodeSignature/', 'SC_Info/', 'embedded.mobileprovision', 'iTunesMetadata.plist', 'META-INF/'):
+                      assert not any(bad in n for n in names), f'privacy leak {bad} in {p}'
+                  mode = (z.getinfo('Payload/Antigravity.app/Antigravity').external_attr >> 16) & 0o777
+                  assert mode == 0o755, f'bad exec mode {oct(mode)} in {p}'
+                  print(f'VERIFIED OK: {p} ({len(names)} files)')
+          "
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-macos-icon-ipas
+          path: work_out/*.ipa
+
+      - name: Update GitHub Releases v1.0.0 & v1.1.0
+        if: ${{ inputs.publish_to_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v1.1.0 work_out/Antigravity_1.1_zh-CN_sideload_fixed.ipa --clobber
+          gh release upload v1.0.0 work_out/Antigravity_1.0_zh-CN_sideload_fixed.ipa --clobber
