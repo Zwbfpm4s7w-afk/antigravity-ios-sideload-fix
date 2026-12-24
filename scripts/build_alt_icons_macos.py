@@ -441,17 +441,44 @@ def merge_car_with_bom_framework(orig_car: Path, alt_car: Path, out_car: Path) -
     print(f"[Merge] orig APPEARANCES={orig_app}")
     print(f"[Merge] alt  APPEARANCES={alt_app}")
 
-    # Find highest existing Identifier (attribute 17) in original FACETKEYS
-    max_ident = 0
+    # Collect all existing Identifiers (attribute 17) in original FACETKEYS
+    used_idents: set[int] = set()
     existing_facet_names = set()
     for fk, fv in orig_data["facetkeys"]:
         existing_facet_names.add(fk.decode("utf-8", "ignore"))
         _, _, attrs = decode_facet_value(fv)
         for ak, av in attrs:
-            if ak == 17 and av > max_ident:
-                max_ident = av
-    next_ident = max_ident + 10
-    print(f"[Merge] max existing Identifier={max_ident}, allocating from {next_ident}")
+            if ak == 17:
+                used_idents.add(av)
+
+    def alloc_ident(start: int = 60000) -> int:
+        cand = start
+        while cand in used_idents or cand == 0:
+            cand = (cand + 1) if cand < 65534 else 1000
+        used_idents.add(cand)
+        return cand
+
+    print(f"[Merge] existing Identifiers={len(used_idents)}, max={max(used_idents) if used_idents else 0}")
+
+    # Detect endianness of RENDITIONS keys for a given car (little-endian '<' vs big-endian '>')
+    def detect_endian(renditions: list[tuple[bytes, bytes]], kf: list[int], known_ids: set[int]) -> str:
+        if 17 not in kf:
+            return "<"
+        idx17 = kf.index(17)
+        hits_le = 0
+        hits_be = 0
+        for rk, _ in renditions:
+            if len(rk) != len(kf) * 2:
+                continue
+            v_le = struct.unpack_from("<H", rk, idx17 * 2)[0]
+            v_be = struct.unpack_from(">H", rk, idx17 * 2)[0]
+            if v_le in known_ids:
+                hits_le += 1
+            if v_be in known_ids:
+                hits_be += 1
+        return "<" if hits_le >= hits_be else ">"
+
+    orig_endian = detect_endian(orig_data["renditions"], orig_kf, used_idents)
 
     # Map alt Identifier -> new Identifier
     id_map: dict[int, int] = {}
@@ -466,19 +493,23 @@ def merge_car_with_bom_framework(orig_car: Path, alt_car: Path, out_car: Path) -
         for ak, av in attrs:
             if ak == 17:
                 if av not in id_map:
-                    id_map[av] = next_ident
-                    next_ident += 1
+                    id_map[av] = alloc_ident()
                 new_attrs.append((ak, id_map[av]))
             else:
                 new_attrs.append((ak, av))
         new_facets.append((fk, encode_facet_value(x, y, new_attrs)))
         print(f"[Merge] facet {name!r}: {attrs} -> {new_attrs}")
 
-    # Remap rendition keys from alt_kf -> orig_kf (RENDITIONS keys are Big-Endian uint16!)
+    alt_endian = detect_endian(alt_data["renditions"], alt_kf, set(id_map.keys()))
+    print(f"[Merge] detected RENDITIONS endianness: orig={orig_endian!r}, alt={alt_endian!r}")
+
+    # Remap rendition keys from alt_kf -> orig_kf
     # Token 17 = Identifier, Token 7 = Appearance
     new_renditions: list[tuple[bytes, bytes]] = []
     for rk, rv in alt_data["renditions"]:
-        vals = list(struct.unpack(f">{len(alt_kf)}H", rk))
+        if len(rk) != len(alt_kf) * 2:
+            continue
+        vals = list(struct.unpack(f"{alt_endian}{len(alt_kf)}H", rk))
         kv = dict(zip(alt_kf, vals))
         old_id = kv.get(17, 0)
         if old_id not in id_map:
@@ -488,11 +519,12 @@ def merge_car_with_bom_framework(orig_car: Path, alt_car: Path, out_car: Path) -
             app_name = alt_app_by_id.get(kv[7])
             if app_name and app_name in orig_app:
                 kv[7] = orig_app[app_name]
-        remapped_key = struct.pack(f">{len(orig_kf)}H", *[kv.get(tok, 0) for tok in orig_kf])
+        remapped_key = struct.pack(f"{orig_endian}{len(orig_kf)}H", *[kv.get(tok, 0) for tok in orig_kf])
         new_renditions.append((remapped_key, rv))
 
     if not new_renditions:
-        raise RuntimeError(f"No renditions matched id_map={id_map}! Check KEYFORMAT endianness.")
+        sample = [rk.hex() for rk, _ in alt_data["renditions"][:5]]
+        raise RuntimeError(f"No renditions matched id_map={id_map}! alt_endian={alt_endian}, sample={sample}")
 
     print(f"[Merge] inserting {len(new_facets)} facets, {len(new_renditions)} renditions")
 
