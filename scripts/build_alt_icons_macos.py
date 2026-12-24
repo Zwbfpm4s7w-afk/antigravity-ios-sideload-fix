@@ -598,12 +598,14 @@ def merge_car_with_bom_framework(orig_car: Path, alt_car: Path, out_car: Path) -
         raise RuntimeError(f"assetutil verification failed: rc={res.returncode}")
 
     info = json.loads(res.stdout)
-    zenith_apps = sorted({x.get("Appearance") for x in info if isinstance(x, dict) and x.get("Name") == "AppIconZenith"})
-    graphite_apps = sorted({x.get("Appearance") for x in info if isinstance(x, dict) and x.get("Name") == "AppIconGraphite"})
+    zenith_items = [x for x in info if isinstance(x, dict) and x.get("Name") == "AppIconZenith"]
+    graphite_items = [x for x in info if isinstance(x, dict) and x.get("Name") == "AppIconGraphite"]
+    zenith_apps = sorted({x.get("Appearance") or "UIAppearanceAny" for x in zenith_items})
+    graphite_apps = sorted({x.get("Appearance") or "UIAppearanceAny" for x in graphite_items})
     primary_count = sum(1 for x in info if isinstance(x, dict) and str(x.get("Name", "")).startswith("AppIcon"))
     print(f"[assetutil] OK! total items={len(info)}, AppIcon* items={primary_count}")
-    print(f"[assetutil] AppIconZenith appearances  = {zenith_apps}")
-    print(f"[assetutil] AppIconGraphite appearances = {graphite_apps}")
+    print(f"[assetutil] AppIconZenith ({len(zenith_items)} items) appearances  = {zenith_apps}")
+    print(f"[assetutil] AppIconGraphite ({len(graphite_items)} items) appearances = {graphite_apps}")
     if not zenith_apps or not graphite_apps:
         raise RuntimeError("Merged Assets.car missing AppIconZenith or AppIconGraphite!")
 
